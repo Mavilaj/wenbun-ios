@@ -1,0 +1,71 @@
+name: Build iOS (unsigned IPA)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install tools
+        run: brew install xcodegen || true
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Create iOS project
+        run: |
+          rm -rf src-tauri/gen/apple
+          npx tauri ios init --ci
+          npx tauri icon static/wenbun-512.png
+
+      - name: Turn off code signing (Sideloadly signs it later)
+        run: |
+          PBX=$(ls src-tauri/gen/apple/*.xcodeproj/project.pbxproj)
+          sed -i '' 's/buildSettings = {/buildSettings = {\
+          CODE_SIGNING_ALLOWED = NO;\
+          CODE_SIGNING_REQUIRED = NO;\
+          CODE_SIGN_IDENTITY = "";\
+          /g' "$PBX"
+          grep -c "CODE_SIGNING_ALLOWED = NO" "$PBX"
+
+      - name: Build and archive
+        # The final "export" step needs an Apple signing team and is expected to fail.
+        # The unsigned archive it produces before that is all we need.
+        run: npx tauri ios build --ci --target aarch64 || echo "tauri exited with $? (expected at export)"
+
+      - name: Package unsigned IPA
+        run: |
+          APP=$(find src-tauri/gen/apple -path "*.xcarchive/Products/Applications/*.app" -maxdepth 8 | head -1)
+          if [ -z "$APP" ]; then
+            echo "No archive found, looking for any built .app"
+            APP=$(find src-tauri/gen/apple ~/Library/Developer/Xcode/DerivedData -name "*.app" -path "*iphoneos*" 2>/dev/null | head -1)
+          fi
+          echo "Using: $APP"
+          test -n "$APP"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -qry WenBun-unsigned.ipa Payload && ls -lh WenBun-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WenBun-iOS
+          path: out/WenBun-unsigned.ipa
